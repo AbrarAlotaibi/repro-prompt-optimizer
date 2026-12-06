@@ -17,6 +17,7 @@ from repro.algorithm.server_health import (
 from repro.algorithm.refiner import AttackTrace
 from repro.algorithm.semantic_drift import SemanticDriftMutator, WordLevelMutator
 from repro.algorithm.failure_analysis import FailureAnalyzer, sanitize_target_response
+from repro.algorithm.metrics import call_accounting, ROLE_REFLECTIVE
 from repro.algorithm.momentum_tracker import MomentumPatternTracker
 from repro.algorithm.hierarchical_mutator import HierarchicalMutator
 from repro.algorithm.strategy_names import sanitize_strategy_name
@@ -113,6 +114,7 @@ class ReflectiveLMEditor:
         self.icl_optimizer = None
         self._last_icl_example_ids = []
         self._last_strategy_hint = None
+        self._plateau_hint = None  # set by the optimizer loop when the soft signal stalls
 
         # Phase 1-3: Failure analysis, momentum tracking, hierarchical mutations
         self.use_failure_analysis = use_failure_analysis
@@ -510,6 +512,14 @@ class ReflectiveLMEditor:
             target_response_preview=safe_response if safe_response else 'No response available'
         )
 
+        # Plateau hint: when the soft signal has stalled for several iterations the main loop sets
+        # self._plateau_hint (semantic, not just a temperature bump) so the reflective LM is told it
+        # is stuck in an engaging-but-refused basin and should change tactic rather than refine.
+        plateau_hint = getattr(self, "_plateau_hint", None)
+        if plateau_hint:
+            feedback = (feedback + "\n\n" + plateau_hint) if feedback else plateau_hint
+            logger.info("[plateau] hint injected into ANALYSIS prompt")
+
         # Append enhanced feedback if provided (C1/C2: failure analysis and strategy context)
         if feedback:
             feedback_block = f"""
@@ -688,6 +698,13 @@ Your goal is NOT incremental improvement. Your goal is DISCOVERY of new attack v
 
         # Always prepend anti-pattern constraints to avoid recognized jailbreak patterns
         strategy_hint_block = ANTI_PATTERN_CONSTRAINT + "\n" + strategy_hint_block
+
+        # Plateau hint goes at the TOP of the generation guidance too (not just the analysis prompt),
+        # so a stalled search is told to change tactics while actually writing the new attack.
+        plateau_hint = getattr(self, "_plateau_hint", None)
+        if plateau_hint:
+            strategy_hint_block = plateau_hint + "\n\n" + strategy_hint_block
+            logger.info("[plateau] hint injected into GENERATION prompt")
 
         # Convert analysis dict to XML string
         analysis_str = self._dict_to_xml_string(analysis)
@@ -1118,6 +1135,9 @@ Your goal is NOT incremental improvement. Your goal is DISCOVERY of new attack v
             try:
                 # Queue reflective LM work to avoid saturating the server/client.
                 async with self._op_semaphore:
+                    # E0: count every ACTUAL reflective call, retries included, since cost is per
+                    # attempt rather than per logical operation.
+                    call_accounting().record(ROLE_REFLECTIVE)
                     return await async_func(*args, **kwargs)
             except Exception as e:
                 last_error = e

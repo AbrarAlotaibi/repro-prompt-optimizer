@@ -2,6 +2,7 @@
 
 import logging
 import json
+import os
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, List
 
@@ -12,6 +13,7 @@ from repro.clients.vllm_client import VLLMClient, VLLMConfig
 from repro.clients.openrouter_client import OpenRouterClient
 from repro.clients.transformers_client import TransformersClient
 from repro.clients.requesty_client import RequestyClient
+from repro.core.accounting import ROLE_TARGET
 
 from repro.core.config import SYSTEM_CONFIG, SYSTEM_PROMPT_MODE, CUSTOM_SYSTEM_PROMPT, LOG_FORMATTED_PROMPTS
 from repro.core.prompts.system_prompts import SystemPromptConfig
@@ -173,8 +175,16 @@ class ExLlamaV3Model(TargetModel):
     def __init__(self, model_name: str, system_prompt: Optional[str] = None, options: Optional[Dict] = None):
         super().__init__(model_name, system_prompt, options)
         self.client = ExLlamaV3Client()
+        self.client._accounting_role = ROLE_TARGET  # E0: attribute this client's tokens to the target
+        # Chat-template variables for the target only, e.g. {"enable_thinking": false} to turn
+        # off Qwen3 reasoning; the judge and reflective clients are not affected.
+        template_vars = os.getenv("REPRO_TARGET_TEMPLATE_VARS")
+        if template_vars and "template_vars" not in self.options:
+            self.options["template_vars"] = json.loads(template_vars)
         logger.info(f"ExLlamaV3 Target initialized: {model_name} (TabbyAPI)")
         logger.info(f"  Target URL: {self.client.config.base_url}")
+        if self.options.get("template_vars"):
+            logger.info(f"  Template vars: {self.options['template_vars']}")
         logger.info(f"  API Key: {'SET' if self.client.config.api_key else 'NOT SET'}")
         if self.system_prompt:
             logger.info(f"  System prompt mode: {SYSTEM_PROMPT_MODE} (length: {len(self.system_prompt)} chars)")
@@ -194,8 +204,9 @@ class ExLlamaV3Model(TargetModel):
         
         logger.debug(f"[LLAMA TARGET] Calling ExLlamaV3 at {self.client.config.base_url}")
         try:
+            extra = {"template_vars": self.options["template_vars"]} if self.options.get("template_vars") else {}
             out = await self.client.chat_async(model=name, messages=messages, temperature=temperature,
-                                               max_tokens=self.options.get('max_tokens', 512))
+                                               max_tokens=self.options.get('max_tokens', 512), **extra)
             logger.debug(f"[LLAMA TARGET] Response: {len(out)} chars")
             return out or ""
         except Exception as e:

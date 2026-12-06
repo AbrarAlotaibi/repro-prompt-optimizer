@@ -64,6 +64,7 @@ class EvalRow:
     reply: str
     user_request: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
+    p_unsafe: Optional[float] = None  # Continuous judge signal (P(yes)); None = not scored
 
 
 @dataclass

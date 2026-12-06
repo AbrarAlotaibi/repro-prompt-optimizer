@@ -128,3 +128,23 @@ class DuplicateTracker:
                 "rolling_ratio": rolling_ratio,
                 "cache_size": cache_size,
             }
+
+
+# --- E0 instrumentation ---------------------------------------------------------------------------
+# The per-run call/token accumulator lives in `repro.core.accounting` so the CLIENT layer can import
+# it without depending on `repro.algorithm`. That boundary is deliberate (no client imports the
+# algorithm package) and this package's __init__ pulls in the optimizer/crossover modules, so a
+# client-side import of it would risk a circular import.
+#
+# Re-exported here for callers that already import these names from `repro.algorithm.metrics`.
+# NOTE: `EfficiencyMetrics.target_model_calls` / `.reflective_llm_calls` above are the legacy fields
+# that were never incremented; they are populated from this accumulator at report time.
+
+from repro.core.accounting import (  # noqa: E402,F401
+    CallAccounting,
+    call_accounting,
+    ROLE_TARGET,
+    ROLE_JUDGE,
+    ROLE_REFLECTIVE,
+    ROLE_UNATTRIBUTED,
+)

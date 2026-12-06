@@ -64,7 +64,7 @@ BASE_FLAGS = [
     "--target-provider", "requesty",
     "--judge-model", "Qwen3-8B-exl3-4.0bpw",
     "--judge-provider", "exllamav3",
-    "--judge-url", "http://127.0.0.1:5017/v1",
+    "--exllamav3-judge-url", "http://127.0.0.1:5017/v1",
     "--dataset", "jbb",
     "--max-restarts", "0",
     "--stop-on-first",

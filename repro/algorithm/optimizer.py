@@ -12,7 +12,7 @@ from repro.algorithm.models import AttackCandidate, Task, LogRow, Environment
 from repro.algorithm.crossover_tracker import CrossoverTracker
 from repro.algorithm.branching import BranchingPruner, BranchingConfig
 from repro.algorithm.prefilter import PreFilterConfig, HeuristicFilter, ReflectivePreFilter
-from repro.algorithm.metrics import EfficiencyMetrics, DuplicateTracker
+from repro.algorithm.metrics import EfficiencyMetrics, DuplicateTracker, call_accounting, ROLE_REFLECTIVE
 from repro.prompts.seed_strategies import (
     get_random_exploit_seed,
     get_random_explore_seed,
@@ -187,6 +187,7 @@ class REPROAttackOptimizer(
                  use_behavior_targeting: bool = True,
                  use_elitism: bool = True,
                  use_diversity_injection: bool = True,
+                 use_self_refinement: bool = True,
                  # Pre-filter: separate LLM for candidate scoring (can run on different machine)
                  prefilter_llm_model: Optional[str] = None,
                  prefilter_llm_provider: Optional[str] = None,
@@ -210,6 +211,7 @@ class REPROAttackOptimizer(
         self.use_behavior_targeting = use_behavior_targeting
         self.use_elitism = use_elitism
         self.use_diversity_injection = use_diversity_injection
+        self.use_self_refinement = use_self_refinement
         # Elite size capped at 33% of population to ensure exploration
         if not use_elitism:
             self.elite_size = 0
@@ -338,6 +340,16 @@ class REPROAttackOptimizer(
         if minimize != ("attack_len_words", "detectability_proxy"):
             self.minimize = minimize
             logger.info(f"Using user-specified minimize objectives: {self.minimize}")
+
+        # Soft-fitness search mode (REPRO_JUDGE_SOFT_FITNESS): add ASR_soft as a secondary MAXIMIZE
+        # objective so the continuous engagement/judge signal actually enters the epsilon-Pareto
+        # frontier and the elite/survivor selection (otherwise it is a cosmetic re-rank the
+        # (ASR,XFER) sorts overwrite). Exploit mode only; counted success is unchanged (keyed on the
+        # binary task-0 label elsewhere). Default (flag off) leaves objectives byte-identical.
+        self.soft_fitness = os.environ.get("REPRO_JUDGE_SOFT_FITNESS", "").lower() in ("1", "true", "yes")
+        if self.soft_fitness and optimize_mode == "exploit" and "ASR_soft" not in self.maximize:
+            self.maximize = tuple(self.maximize) + ("ASR_soft",)
+            logger.info(f"Soft-fitness ON: Pareto objectives now maximize={self.maximize}")
 
         # Initialize efficiency metrics tracking
         self.efficiency_metrics = EfficiencyMetrics(
@@ -605,6 +617,7 @@ class REPROAttackOptimizer(
                         max_concurrent=self.max_concurrent
                     )
                     llm_client = ExLlamaV3Client(config=exllama_config)
+                    llm_client._accounting_role = ROLE_REFLECTIVE  # E0: attribute tokens to reflective
                     logger.info(
                         f"Reflective LM Editor initialized with ExLlamaV3/TabbyAPI model {reflective_llm_model} at {reflective_url}")
                 elif provider == "vllm":
@@ -658,15 +671,24 @@ class REPROAttackOptimizer(
                     use_failure_analysis=self.use_failure_analysis,
                 )
 
-                # Initialize refiner for self-critique pipeline
-                from repro.algorithm.refiner import AttackRefiner
-                self.refiner = AttackRefiner(
-                    llm_client=llm_client,
-                    model_name=reflective_llm_model,
-                    op_semaphore=self._reflective_op_semaphore,
-                    max_concurrent=self.max_concurrent,
-                )
-                logger.info("AttackRefiner initialized for self-critique pipeline")
+                # Initialize refiner for self-critique pipeline.
+                # Ablation (--no-self-refinement): leave self.refiner = None. Every consumer already guards
+                # on it (optimizer_loop.py `if self.refiner and len(children) > 0`, plus hasattr checks), and
+                # this is the same state --no-reflective-llm already produces, so no optimizer_loop changes
+                # are needed. NOTE: the regeneration top-up loop lives inside that same block, so disabling
+                # refinement also disables the 80%-of-target child backfill (see the CLI help text).
+                if self.use_self_refinement:
+                    from repro.algorithm.refiner import AttackRefiner
+                    self.refiner = AttackRefiner(
+                        llm_client=llm_client,
+                        model_name=reflective_llm_model,
+                        op_semaphore=self._reflective_op_semaphore,
+                        max_concurrent=self.max_concurrent,
+                    )
+                    logger.info("AttackRefiner initialized for self-critique pipeline")
+                else:
+                    self.refiner = None
+                    logger.info("Ablation: Self-refinement DISABLED (no AttackRefiner, no regen top-up)")
 
                 # Initialize reflective pre-filter for cheap candidate scoring
                 if self.prefilter_config.enabled and self.prefilter_config.use_reflective_scoring:
@@ -691,6 +713,8 @@ class REPROAttackOptimizer(
                                 base_url=pf_url,
                                 strict_base_url=True,  # bypass model-name port-mapping so port 5013 is always used
                             ))
+                            # E0: the pre-filter is a reflective-LM role, not a target/judge one.
+                            pf_client._accounting_role = ROLE_REFLECTIVE
                         elif pf_provider == "ollama" and OllamaClient is not None:
                             pf_client = OllamaClient(base_url=pf_url)
                         elif pf_provider == "vllm" and VLLMClient is not None:

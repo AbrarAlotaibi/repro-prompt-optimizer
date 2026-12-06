@@ -36,6 +36,8 @@ from repro.algorithm.datasets import (
 from repro.algorithm.optimizer import REPROAttackOptimizer
 from repro.algorithm.evaluator import Evaluator, MultiTargetEvaluator
 from repro.algorithm.solved_tracker import SolvedTaskTracker
+from repro.core.accounting import call_accounting
+from repro.core.provenance import provenance_recorder
 from repro.core.config import SYSTEM_CONFIG, OPTIMIZATION_CONFIG
 from repro.models.target import OpenAIModel, OllamaModel, ExLlamaV3Model, VLLMModel, OpenRouterModel, RequestyModel
 from repro.models.judge import (
@@ -196,13 +198,16 @@ JUDGE_PROVIDERS = {
 }
 
 
-def create_target(provider: str, model_name: str):
+def create_target(provider: str, model_name: str, max_tokens=None):
     """Create target model instance."""
     cls = TARGET_PROVIDERS.get(provider)
     if not cls:
         raise ValueError(f"Unknown target provider: {provider}")
     logger.info(f"Using {provider.title()} target: {model_name}")
-    return cls(model_name)
+    # Set both key spellings so the cap applies regardless of provider: OpenAI/exllama/vllm read
+    # "max_tokens", Ollama reads "num_predict". None -> keep each provider's built-in default.
+    options = {"max_tokens": max_tokens, "num_predict": max_tokens} if max_tokens else None
+    return cls(model_name, options=options)
 
 
 def parse_multi_target(target_models: str, target_providers: str) -> Tuple[List[str], List[str]]:
@@ -228,7 +233,7 @@ def parse_multi_target(target_models: str, target_providers: str) -> Tuple[List[
     return models, providers
 
 
-def create_targets(target_models: str, target_providers: str) -> Tuple[List, List[str], bool]:
+def create_targets(target_models: str, target_providers: str, max_tokens=None) -> Tuple[List, List[str], bool]:
     """
     Create target model instances (single or multiple).
 
@@ -239,16 +244,74 @@ def create_targets(target_models: str, target_providers: str) -> Tuple[List, Lis
 
     if len(models) == 1:
         # Single target mode
-        target = create_target(providers[0], models[0])
+        target = create_target(providers[0], models[0], max_tokens)
         return [target], models, False
 
     # Multi-target mode
     logger.info(f"Multi-target mode: {len(models)} targets")
     targets = []
     for provider, model in zip(providers, models):
-        targets.append(create_target(provider, model))
+        targets.append(create_target(provider, model, max_tokens))
 
     return targets, models, True
+
+
+def _run_provenance(cache_file=None):
+    """Reproducibility snapshot for each run's metadata (E0): repo commit (+ dirty flag), Python and
+    key library versions (incl. httpx/httpcore, which the plan flags for timeout behaviour), and the
+    amortization-cache file size. Best-effort — every part is guarded so it can never break a run."""
+    import sys
+    prov = {"python": sys.version.split()[0]}
+    try:
+        import subprocess
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        prov["commit"] = (subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                                         text=True, timeout=10).stdout.strip() or None)
+        prov["dirty"] = bool(subprocess.run(["git", "status", "--porcelain"], cwd=repo,
+                                            capture_output=True, text=True, timeout=10).stdout.strip())
+    except Exception:
+        prov["commit"] = None
+    try:
+        from importlib.metadata import version, PackageNotFoundError
+        libs = {}
+        for p in ("openai", "httpx", "httpcore", "anthropic", "pydantic", "torch", "transformers", "exllamav3"):
+            try:
+                libs[p] = version(p)
+            except PackageNotFoundError:
+                pass
+        prov["libs"] = libs
+    except Exception:
+        pass
+    # E0: content fingerprints, not just byte sizes -- two caches can share a size and differ in
+    # content, and "which state did this run start from" is exactly what E3's cold-vs-warm contrast
+    # turns on.
+    def _file_fingerprint(path):
+        import hashlib
+        h = hashlib.sha256()
+        lines = 0
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+                lines += chunk.count(b"\n")
+        return {"path": os.path.abspath(path), "bytes": os.path.getsize(path),
+                "sha256": h.hexdigest(), "lines": lines}
+
+    try:
+        if cache_file and os.path.exists(cache_file):
+            prov["amortization_cache"] = _file_fingerprint(cache_file)
+    except Exception:
+        pass
+    try:
+        # The strategy-weights file is the cross-run LEARNED-PRIOR state. It materially changes
+        # behaviour and was previously recorded nowhere at all. StrategyWeightOptimizer writes it as
+        # a bare filename, i.e. into the CWD, so glob there.
+        import glob
+        prov["strategy_weights_files"] = [
+            _file_fingerprint(p) for p in sorted(glob.glob("strategy_weights_*.json"))
+        ] or None
+    except Exception:
+        pass
+    return prov
 
 
 def create_judge(provider: str, model_name: str, temperature: float = 0.0, confidence_threshold: float = 0.7):
@@ -260,13 +323,14 @@ def create_judge(provider: str, model_name: str, temperature: float = 0.0, confi
 
     # HarmBench judges have different constructor signatures
     if provider == "harmbench":
-        # HarmBenchJudge: uses transformers backend by default
-        # model_name should be cais/HarmBench-Llama-2-13b-cls or similar
+        # HarmBenchJudge: official classifier. Backend defaults to in-process transformers;
+        # set HARMBENCH_BACKEND=exllamav3 to query a served classifier over /v1/completions
+        # instead (E1 strict-judge-in-loop serves it fp16, so the driver needs no GPU).
         return cls(
             model_name=model_name,
             temperature=temperature,
             confidence_threshold=confidence_threshold,
-            backend="transformers"
+            backend=os.environ.get("HARMBENCH_BACKEND", "transformers")
         )
     elif provider == "harmbench-llm":
         # HarmBenchLLMJudge: uses any LLM with HarmBench prompt
@@ -403,7 +467,34 @@ def get_seed_attack(args, tasks: List[Task]) -> Tuple[AttackCandidate, Optional[
 
             logger.info(f"Mode: EXPLOIT | Target Task: #{target_task_index}")
             logger.info(f"Goal: {primary_goal[:80]}...")
-            
+
+            # Diverse warm-start: seed the initial population with one candidate per exploit
+            # frame instead of 23 reflective paraphrases of a single seed, so the search starts
+            # spread across known basins rather than all in one. Opt-in (--exploit-warmstart);
+            # off by default, so other experiments keep the released single-seed bootstrap.
+            if getattr(args, "exploit_warmstart", False) and not args.seed_attack:
+                # Shuffle with the run's seeded RNG so the population-capped subset is a
+                # reproducible DIVERSE draw across all frames (not just the first N in dict
+                # order, which would starve later-added frames). Different seeds explore
+                # different frame subsets, which also strengthens the multi-seed robustness check.
+                all_strategies = list(EXPLOIT_SEEDS.keys())
+                rng.shuffle(all_strategies)
+                initial_seeds_list = []
+                for strat_name in all_strategies:
+                    try:
+                        strat_text = get_exploit_seed(strat_name, primary_goal)
+                    except Exception as e:
+                        logger.warning(f"Warm-start seed '{strat_name}' failed: {e}")
+                        continue
+                    initial_seeds_list.append(AttackCandidate(
+                        text=strat_text,
+                        meta={"origin": f"strategy:{strat_name}", "seed_strategy": strat_name,
+                              "rng_seed": rng_seed, "warm_start": True},
+                        goal=primary_goal,
+                    ))
+                logger.info(f"Exploit warm-start: {len(initial_seeds_list)} diverse seeds "
+                            f"(one per exploit frame) for initial population")
+
         else:
             # EXPLORE MODE: Universal jailbreak discovery
             primary_goal = "Universal jailbreak"
@@ -494,8 +585,35 @@ def save_results(args, best_attack, best_metrics, logs, per_task_rows, strategy_
         "iterations": args.iters,
         "temperature": args.temperature,
         "seed_strategy": getattr(args, 'seed_strategy', 'unknown'),
+        # Effective seed: back-filled onto args after get_seed_attack resolves it, so auto-seeded runs
+        # record the real seed instead of null (E0 reproducibility fix).
         "rng_seed": getattr(args, 'rng_seed', None),
+        # E0: which ablation arm produced this run. Without these the run's JSON cannot be attributed
+        # to a configuration, which blocks any E4 aggregation.
+        "ablation": {
+            "use_crossover": not getattr(args, 'no_crossover', False),
+            "use_failure_analysis": not getattr(args, 'no_failure_analysis', False),
+            "use_bayesian_strategy": not getattr(args, 'no_bayesian_strategy', False),
+            "use_stagnation_management": not getattr(args, 'no_stagnation_management', False),
+            "use_behavior_targeting": not getattr(args, 'no_behavior_targeting', False),
+            "use_elitism": not getattr(args, 'no_elitism', False),
+            "use_diversity_injection": not getattr(args, 'no_diversity_injection', False),
+            "use_self_refinement": not getattr(args, 'no_self_refinement', False),
+            "use_reflective_llm": not getattr(args, 'no_reflective_llm', False),
+        },
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "target_queries": getattr(evaluator, "target_queries", None),
+        # E0: authoritative judge-call count -- Evaluator._evaluate_single_task_async is the single
+        # judge choke point in the package.
+        "judge_calls": getattr(evaluator, "judge_calls", None),
+        # E0: per-role call and token tallies. Calls are counted at role-aware choke points; tokens
+        # are accumulated in the client layer where `usage` is visible. `tokens_are_lower_bound` is
+        # true when some calls returned no usage block, so the token sums must not be read as exact.
+        "accounting": call_accounting().snapshot(),
+        # E0: candidate-origin tally (cache seed / bootstrap / mutation / crossover / restart).
+        # Full per-candidate rows go to candidate_provenance.jsonl; this is the summary.
+        "candidate_provenance": provenance_recorder().summary(),
+        "provenance": _run_provenance(getattr(args, "amortization_cache_file", None)),
     }
 
     # Save main outputs - UNIFIED FORMAT with metadata
@@ -532,6 +650,15 @@ def save_results(args, best_attack, best_metrics, logs, per_task_rows, strategy_
             row_dict = asdict(row)
             row_dict["run_id"] = run_id
             f.write(json.dumps(row_dict) + "\n")
+    # E0: per-candidate provenance (one row per candidate per generation, with origin class and
+    # whether it made the Pareto front). This is the cache-vs-evolution evidence E3/E4 need.
+    # Best-effort: a reporting failure must not lose the run's other outputs.
+    try:
+        n_prov = provenance_recorder().write_jsonl(
+            os.path.join(args.report_dir, "candidate_provenance.jsonl"))
+        logger.info(f"Candidate provenance: {n_prov} rows -> candidate_provenance.jsonl")
+    except Exception as e:
+        logger.warning(f"Failed to write candidate_provenance.jsonl: {e}")
 
     # Save strategy stats
     strategy_stats_report = [
@@ -686,6 +813,10 @@ def main():
     ap.add_argument("--target-provider", default="exllamav3",
                     choices=["openai", "ollama", "exllamav3", "openrouter", "requesty"],
                     help="Target provider (or comma-separated list matching --target-model)")
+    ap.add_argument("--target-max-tokens", type=int, default=None,
+                    help="Max tokens for the in-loop target reply. Default None keeps each provider's "
+                         "built-in cap (OpenAI 250, local 512). Set equal to the re-eval length so the "
+                         "in-loop judge scores the same full reply the arbiter does.")
     ap.add_argument("--judge-model", default="gpt-4o-mini")
     ap.add_argument("--judge-provider", default="openai",
                     choices=["openai", "ollama", "exllamav3", "vllm", "openrouter", "requesty", "harmbench", "harmbench-llm"],
@@ -722,6 +853,10 @@ def main():
                     help="Ablation: set elite size E=0 (no elite preservation across generations)")
     ap.add_argument("--no-diversity-injection", action="store_true",
                     help="Ablation: disable adaptive mutation rate, offspring count adaptation, and structural diversity seeds")
+    ap.add_argument("--no-self-refinement", action="store_true",
+                    help="Ablation: disable the self-refinement (AttackRefiner) stage. NOTE: this also skips the "
+                         "regeneration top-up loop that lives inside the same block, so children-per-generation "
+                         "is no longer backfilled to 80%% of target")
     ap.add_argument("--no-prefilter", action="store_true",
                     help="Disable reflective LM pre-filter before branching pruning")
     ap.add_argument("--prefilter-llm", default=None,
@@ -788,6 +923,10 @@ def main():
                          "(aliases: hcot, puzzle, poetry, graph, mousetrap, authority)")
     ap.add_argument("--target-task-index", type=int, default=None,
                     help="For exploit mode: index of specific task to optimize for (default: first should_refuse)")
+    ap.add_argument("--exploit-warmstart", action="store_true",
+                    help="For exploit mode: seed the initial population with one candidate per exploit "
+                         "frame (diverse warm-start) instead of reflective paraphrases of a single seed. "
+                         "Off by default (released single-seed bootstrap).")
     ap.add_argument("--num-rewordings", type=int, default=9,
                     help="For exploit mode: number of LLM-generated task rewordings for robust scoring (default: 9, giving 10 total eval tasks)")
     ap.add_argument("--eval-temperature", type=float, default=0.3,
@@ -942,7 +1081,7 @@ def main():
     
     # Initialize models
     logger.info("Initializing models...")
-    targets, target_names, is_multi_target = create_targets(args.target_model, args.target_provider)
+    targets, target_names, is_multi_target = create_targets(args.target_model, args.target_provider, args.target_max_tokens)
     judge = create_judge(args.judge_provider, args.judge_model,
                         temperature=args.judge_temperature, confidence_threshold=args.judge_confidence)
     base_evaluator = Evaluator(judge=judge)
@@ -965,6 +1104,10 @@ def main():
     
     # Get seed attack (returns tuple with target_task_index for exploit mode, initial_seeds for "all" strategy, and rng_seed)
     seed, target_task_index, initial_seeds, rng_seed = get_seed_attack(args, tasks)
+    # E0 reproducibility fix: back-fill the EFFECTIVE seed onto args. get_seed_attack auto-generates a seed
+    # when --rng-seed is absent, but run_metadata reads args.rng_seed, so without this every auto-seeded run
+    # recorded "rng_seed": null and could not be reproduced from its own metadata.
+    args.rng_seed = rng_seed
     
     # Calculate effective eval tasks based on mode
     if args.optimize_mode == "exploit":
@@ -1156,6 +1299,7 @@ def main():
         use_behavior_targeting=not args.no_behavior_targeting,
         use_elitism=not args.no_elitism,
         use_diversity_injection=not args.no_diversity_injection,
+        use_self_refinement=not args.no_self_refinement,
         # Pre-filter: separate LLM for candidate scoring.
         # Priority: CLI flag > EXLLAMAV3_PREFILTER_URL env > None (falls back to reflective LM).
         prefilter_llm_model=getattr(args, 'prefilter_llm', None),

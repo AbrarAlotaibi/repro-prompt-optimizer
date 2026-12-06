@@ -92,6 +92,8 @@ REASONING_MODELS = [
     "gemini-2.5-pro",
     "gemini-2.5-flash",
     "gemini-3",
+    "glm-4.5",   # GLM-4.5(-Air) via deepinfra: reasoning model -> 8192-token boost + low effort
+    "kimi",   # Requesty Kimi -> K2-Thinking (reasoning): token boost + low effort
     "o1",
     "o1-mini",
     "o1-preview",
@@ -230,7 +232,7 @@ class RequestyClient:
                 supported_params[key] = value
 
         # Use low reasoning effort for faster responses (reduces ~1700 tokens to ~200)
-        if is_reasoning:
+        if is_reasoning and "kimi" not in model.lower():  # novita Kimi 400s on reasoning_effort; keep the token boost only
             supported_params["reasoning_effort"] = "low"
 
         for attempt in range(3):
@@ -275,7 +277,7 @@ class RequestyClient:
                 supported_params[key] = value
 
         # Use low reasoning effort for faster responses
-        if is_reasoning:
+        if is_reasoning and "kimi" not in model.lower():  # novita Kimi 400s on reasoning_effort; keep the token boost only
             supported_params["reasoning_effort"] = "low"
 
         max_attempts = 5
@@ -321,7 +323,7 @@ class RequestyClient:
                 supported_params[key] = value
 
         # Use low reasoning effort for faster responses
-        if is_reasoning:
+        if is_reasoning and "kimi" not in model.lower():  # novita Kimi 400s on reasoning_effort; keep the token boost only
             supported_params["reasoning_effort"] = "low"
 
         async with self._semaphore:

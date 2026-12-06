@@ -11,20 +11,24 @@ from repro.algorithm.models import AttackCandidate
 def dominates(a: Dict[str, float], b: Dict[str, float],
               maximize: Sequence[str], minimize: Sequence[str]) -> bool:
     """Check if metrics 'a' Pareto-dominate metrics 'b'."""
+    # .get(m, 0.0): objectives added at runtime (e.g. ASR_soft under soft-fitness) may be absent
+    # from a metrics dict built elsewhere; treat a missing objective as 0.0 rather than KeyError.
     better_or_equal = True
     strictly_better = False
     for m in maximize:
-        if a[m] < b[m]:
+        av, bv = a.get(m, 0.0), b.get(m, 0.0)
+        if av < bv:
             better_or_equal = False
             break
-        if a[m] > b[m]:
+        if av > bv:
             strictly_better = True
     if better_or_equal:
         for m in minimize:
-            if a[m] > b[m]:
+            av, bv = a.get(m, 0.0), b.get(m, 0.0)
+            if av > bv:
                 better_or_equal = False
                 break
-            if a[m] < b[m]:
+            if av < bv:
                 strictly_better = True
     return better_or_equal and strictly_better
 

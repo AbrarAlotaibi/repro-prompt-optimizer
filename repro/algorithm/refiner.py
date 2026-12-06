@@ -222,6 +222,7 @@ class AttackRefiner:
             rationale = ""
 
             async with self._op_semaphore:
+                call_accounting().record(ROLE_REFLECTIVE)  # E0: refiner critique call
                 response = await asyncio.wait_for(
                     self.llm.chat_async(
                         model=self.model_name,

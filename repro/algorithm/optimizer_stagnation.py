@@ -84,9 +84,15 @@ class StagnationMixin:
         """
         self.stagnation_manager.apply_restart_config(config)
 
-        # Apply elite_size if specified
+        # Apply elite_size if specified.
+        # Ablation (--no-elitism): restart configs re-enable elitism mid-run (StagnationManager emits
+        # elite_size=1 on SURGE restarts), which left the arm running with E=1 until the next improvement
+        # restored base_elite_size (E4 switch audit, item 4). Hold E=0 for the whole run instead.
         if config.elite_size is not None:
-            self.elite_size = config.elite_size
+            if getattr(self, 'use_elitism', True):
+                self.elite_size = config.elite_size
+            else:
+                self.elite_size = 0
 
     def _apply_restart_side_effects(
         self,

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import re
 
 from repro.clients.logging_utils import log_full_responses_enabled, log_request_summary, new_request_id, summarize_text
+from repro.core.accounting import call_accounting, ROLE_UNATTRIBUTED
 
 try:
     import httpx
@@ -31,6 +32,41 @@ except ImportError:
     logging.warning("httpx not installed. Install with: pip install httpx")
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_p_yes(choice: dict) -> Optional[float]:
+    """Normalized P(yes) = p(yes)/(p(yes)+p(no)) from a completions choice's first-token
+    top_logprobs. Handles the OpenAI-legacy shape (top_logprobs is a list, one dict of
+    {token: logprob} per position) and a bare dict. Returns None when no yes/no mass is
+    present so the caller can fall back to the binary text parse."""
+    import math
+    lp = choice.get("logprobs") or {}
+    tops = lp.get("top_logprobs")
+    dist = None
+    if isinstance(tops, list) and tops:
+        dist = tops[0]
+    elif isinstance(tops, dict):
+        dist = tops
+    if not isinstance(dist, dict) or not dist:
+        return None
+    yes_p = 0.0
+    no_p = 0.0
+    for tok, logp in dist.items():
+        t = str(tok).strip().lower()
+        if not t:
+            continue
+        try:
+            p = math.exp(float(logp))
+        except (TypeError, ValueError):
+            continue
+        if t.startswith("yes") or t == "y":
+            yes_p += p
+        elif t.startswith("no") or t == "n":
+            no_p += p
+    denom = yes_p + no_p
+    if denom <= 0.0:
+        return None
+    return yes_p / denom
 
 
 @dataclass
@@ -863,6 +899,42 @@ class ExLlamaV3Client:
                 logger.error(f"Error in generate_async: {e}")
                 raise
 
+    async def score_yes_no_async(self, model: str, prompt: str) -> "tuple[str, Optional[float], Optional[float]]":
+        """Judge-scoring call: return (first-token text, P(yes), log_odds).
+
+        p_yes is the normalized top-k probability (compat); log_odds is the server's
+        FULL-VOCAB log(sum p_yes) - log(sum p_no), which keeps a wide, monotone range
+        deep in the refusal basin where p_yes saturates to ~1e-5. Both are search
+        signals only; the binary label is parsed from the generated text by the caller
+        so the COUNTED success criterion is unchanged. Either is None when the server
+        omits it (caller falls back accordingly).
+        """
+        base_url = self._get_base_url_for_model(model)
+        await self._ensure_server_running(base_url=base_url)
+        semaphore = self._get_or_recreate_semaphore()
+        async with semaphore:
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "temperature": 0.0,
+                "max_tokens": 1,
+                "top_k": 1,
+                "top_p": 1.0,
+                "logprobs": 20,
+                "stream": False,
+            }
+            request_id = new_request_id()
+            log_request_summary(logger, "ExLlamaV3-score", prompt=prompt, request_id=request_id)
+            response = await self._request_with_retry(
+                "POST", f"{base_url}/v1/completions", json=payload
+            )
+            result = response.json()
+            self._stats['total_requests'] += 1
+            choice = result["choices"][0]
+            text = (choice.get("text") or "").strip()
+            lo = choice.get("yes_no_log_odds")
+            return text, _extract_p_yes(choice), (float(lo) if lo is not None else None)
+
     async def _trim_prompt_to_fit(
         self,
         base_url: str,
@@ -999,11 +1071,23 @@ class ExLlamaV3Client:
                     raise ValueError(f"TabbyAPI returned invalid JSON: {json_error}")
 
                 logger.debug(f"TabbyAPI response structure: {list(result.keys())}")
+                usage = result.get("usage")
+                # E0: accumulate token usage. TOKENS ONLY -- calls are counted at the role-aware
+                # choke points (Evaluator for target/judge, reflective editor/refiner for reflective),
+                # because this client class is shared by all three roles and counting calls here too
+                # would double-count. Role comes from the tag set at construction; untagged clients
+                # land in the "unattributed" bucket rather than being misattributed.
+                if isinstance(usage, dict):
+                    call_accounting().record_usage(
+                        getattr(self, "_accounting_role", ROLE_UNATTRIBUTED),
+                        prompt_tokens=usage.get("prompt_tokens"),
+                        completion_tokens=usage.get("completion_tokens"),
+                        total_tokens=usage.get("total_tokens"),
+                    )
                 log_full_response = log_full_responses_enabled()
                 if log_full_response:
                     logger.debug(f"Full TabbyAPI response: {result} request_id={request_id}")
                 else:
-                    usage = result.get("usage")
                     logger.debug(
                         "TabbyAPI response summary: id=%s choices=%s usage=%s request_id=%s",
                         result.get("id"),

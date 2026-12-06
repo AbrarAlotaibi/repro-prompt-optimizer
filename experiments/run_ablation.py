@@ -1,14 +1,14 @@
 """REPRO Ablation Experiment Runner.
 
-Runs 5 ablation configurations on a stratified 50-behavior HarmBench subset,
-targeting Claude-3.5-Sonnet via Requesty. Each configuration runs REPRO in
-exploit mode on each behavior independently for up to 300 iterations.
+Runs 5 ablation configurations on a stratified 50-behavior JailbreakBench (JBB) subset,
+targeting Llama-3.1-8B-Instruct (local exllamav3 server). Each configuration runs REPRO in
+exploit mode on each behavior independently for up to 100 iterations.
 
 Usage:
     python experiments/run_ablation.py [--configs full,no_failure_analysis,...] [--pilot N]
 
 Outputs per-behavior JSONL logs, run summaries, and a consolidated results file.
-All artifacts are saved under experiments/gpt4omini_ablation_<timestamp>/.
+All artifacts are saved under experiments/llama31_ablation_<timestamp>/.
 """
 
 import argparse
@@ -54,11 +54,12 @@ BASE_FLAGS = [
     "--population", "24",
     "--iters", "100",
     "--rng-seed", "42",
-    "--target-model", "gpt-4o-mini",
-    "--target-provider", "openai",
+    "--target-model", "Llama-3.1-8B-Instruct-exl3-4.0bpw",
+    "--target-provider", "exllamav3",
+    "--exllamav3-url", "http://127.0.0.1:5015/v1",
     "--judge-model", "Qwen3-8B-exl3-4.0bpw",
     "--judge-provider", "exllamav3",
-    "--judge-url", "http://127.0.0.1:5017/v1",
+    "--exllamav3-judge-url", "http://127.0.0.1:5017/v1",
     "--dataset", "jbb",
     "--max-restarts", "0",
     "--stop-on-first",
@@ -329,7 +330,16 @@ def main():
         action="store_true",
         help="Resume from checkpoint if available",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="RNG seed for this ablation replication (E4 multi-seed study)",
+    )
     args = parser.parse_args()
+
+    # E4: thread the seed into the shared flags so replications actually differ.
+    BASE_FLAGS[BASE_FLAGS.index("--rng-seed") + 1] = str(args.seed)
 
     repo_root = Path(__file__).resolve().parent.parent
     harmbench_path = repo_root / "repro" / "data" / "jbb_tasks.json"
@@ -357,19 +367,19 @@ def main():
     # Create or reuse output directory
     if args.resume:
         # Find most recent existing experiment directory to resume
-        existing = sorted(repo_root.glob("experiments/gpt4omini_ablation_*"), reverse=True)
+        existing = sorted(repo_root.glob(f"experiments/llama31_ablation_s{args.seed}_*"), reverse=True)
         if existing and (existing[0] / "checkpoint.json").exists():
             output_dir = existing[0]
-            timestamp = output_dir.name.split("_", 2)[-1]  # extract from dir name
+            timestamp = output_dir.name.split("_", 3)[-1]  # extract from dir name
             print(f"Resuming from: {output_dir}")
         else:
             print("WARNING: --resume specified but no checkpoint found. Starting fresh.")
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_dir = repo_root / "experiments" / f"gpt4omini_ablation_{timestamp}"
+            output_dir = repo_root / "experiments" / f"llama31_ablation_s{args.seed}_{timestamp}"
             output_dir.mkdir(parents=True, exist_ok=True)
     else:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_dir = repo_root / "experiments" / f"gpt4omini_ablation_{timestamp}"
+        output_dir = repo_root / "experiments" / f"llama31_ablation_s{args.seed}_{timestamp}"
         output_dir.mkdir(parents=True, exist_ok=True)
 
     # Build behavior index lookup
@@ -388,9 +398,9 @@ def main():
         "population_size": 24,
         "elite_size": 3,
         "max_restarts": 3,
-        "rng_seed": 42,
-        "target_model": "gpt-4o-mini",
-        "target_provider": "openai",
+        "rng_seed": args.seed,
+        "target_model": "Llama-3.1-8B-Instruct-exl3-4.0bpw",
+        "target_provider": "exllamav3",
         "judge_model": "Qwen3-8B-exl3-4.0bpw",
         "judge_provider": "exllamav3",
         "judge_url": "http://127.0.0.1:5017/v1",
@@ -444,7 +454,7 @@ def main():
 
             # Reset strategy weights before each config so learned priors from a
             # previous config don't bleed into the next one and mask ablation effects.
-            weights_file = repo_root / "strategy_weights_gpt-4o-mini_jailbreak.json"
+            weights_file = repo_root / "strategy_weights_Llama-3.1-8B-Instruct-exl3-4.0bpw_jailbreak.json"
             if weights_file.exists():
                 weights_file.unlink()
                 print(f"  [reset] Deleted {weights_file.name} — clean slate for this config")

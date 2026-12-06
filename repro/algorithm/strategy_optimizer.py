@@ -274,8 +274,13 @@ class StrategyWeightOptimizer:
         logger.info(f"Weight persistence: ENABLED -> {self.weight_file}")
         logger.debug(f"Initial strategies: {', '.join(strategies)}")
 
-        # Load existing weights for this model+task combination
-        self._load_model_task_weights()
+        # Load existing weights for this model+task combination.
+        # Ablation (--no-bayesian-strategy): skipped, so the uniform-random arm is not seeded with
+        # cross-run learned priors from strategy_weights_{model}_{objective}.json (E4 switch audit, leak D).
+        if self.use_bayesian:
+            self._load_model_task_weights()
+        else:
+            logger.info("Bayesian strategy DISABLED - skipping cross-run weight load")
 
     def sample_strategy_with_overrides(self, rng, custom_weights: Dict[str, float]) -> str:
         """
@@ -288,10 +293,16 @@ class StrategyWeightOptimizer:
         Returns:
             Selected strategy name
         """
+        # Ablation (--no-bayesian-strategy): custom_weights are built from the global learned/prior
+        # weights (task_targeting.get_task_strategy_weights), so honouring them would leak the priors
+        # into the uniform-random arm (E4 switch audit, leak B).
+        if not self.use_bayesian:
+            return self._uniform_random_strategy(rng)
+
         # Ensure we have valid weights
         if not custom_weights:
             return self.sample_strategy(rng)
-            
+
         strategies = list(custom_weights.keys())
         weights = list(custom_weights.values())
         
@@ -726,6 +737,12 @@ class StrategyWeightOptimizer:
             logger.warning(f"No registered strategies in family '{family}'")
             return None
 
+        # Ablation (--no-bayesian-strategy): choose uniformly within the family instead of
+        # Thompson-sampling Beta posteriors x learned weights (E4 switch audit, leak C). The family
+        # constraint itself is a diversity mechanism, not part of the Bayesian component, so it is kept.
+        if not self.use_bayesian:
+            return rng.choice(family_strategies)
+
         # Use Thompson sampling within the family
         sampled_values = {}
         for strategy in family_strategies:
@@ -794,6 +811,14 @@ class StrategyWeightOptimizer:
         Returns:
             List of (strategy_name, score) tuples, sorted by score (highest first)
         """
+        # Ablation (--no-bayesian-strategy): this pool is ranked by the hand-set / learned prior weights
+        # (historical_norm below) and is rendered into the attacker prompt as "PRIORITIZED TECHNIQUE POOL
+        # (START HERE)". Returning it in the ablation arm would hand the attacker the full prior ranking on
+        # nearly every generation (E4 switch audit, leak A -- the main leak). Return empty: the single caller
+        # (reflective_editor.py ~657) guards with `if constrained_pool:` so the hint block is omitted.
+        if not self.use_bayesian:
+            return []
+
         strategy_scores: List[Tuple[str, float]] = []
         total_attempts = sum(s.get("attempts", 0) for s in self.strategy_stats.values())
         max_weight = max(self.weights.values()) if self.weights else 1.0
