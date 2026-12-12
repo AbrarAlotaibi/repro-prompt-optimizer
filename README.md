@@ -103,6 +103,10 @@ observed 8–12% ΔASR effect sizes.
 
 All raw data, per-behavior logs, and analysis outputs are included in this repository:
 
+Run-level details behind the published numbers — code revisions, serving
+configurations, settings the run records do not log, and runs that were started but
+not reported — are in [docs/RUN_NOTES.md](docs/RUN_NOTES.md).
+
 ```
 experiments/
 ├── gpt4omini_ablation_20260417_003149/   # GPT-4o-mini study
