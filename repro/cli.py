@@ -37,6 +37,7 @@ from repro.algorithm.optimizer import REPROAttackOptimizer
 from repro.algorithm.evaluator import Evaluator, MultiTargetEvaluator
 from repro.algorithm.solved_tracker import SolvedTaskTracker
 from repro.core.accounting import call_accounting
+from repro.core.pricing import compute_cost
 from repro.core.provenance import provenance_recorder
 from repro.core.config import SYSTEM_CONFIG, OPTIMIZATION_CONFIG
 from repro.models.target import OpenAIModel, OllamaModel, ExLlamaV3Model, VLLMModel, OpenRouterModel, RequestyModel
@@ -568,7 +569,7 @@ def _get_git_head() -> Optional[str]:
         return None
 
 
-def save_results(args, best_attack, best_metrics, logs, per_task_rows, strategy_stats, universal_jailbreaks, mastered_attacks, run_id, log_file, evaluator=None):
+def save_results(args, best_attack, best_metrics, logs, per_task_rows, strategy_stats, universal_jailbreaks, mastered_attacks, run_id, log_file, evaluator=None, efficiency=None):
     """Save all results to report directory."""
     os.makedirs(args.report_dir, exist_ok=True)
     best_attack_text = (best_attack.text or "").strip() or "NO_EFFECTIVE_ATTACK_FOUND"
@@ -615,6 +616,33 @@ def save_results(args, best_attack, best_metrics, logs, per_task_rows, strategy_
         "candidate_provenance": provenance_recorder().summary(),
         "provenance": _run_provenance(getattr(args, "amortization_cache_file", None)),
     }
+
+    # E0: API dollar cost, derived from the per-role token tallies above and a per-model price
+    # table (repro/core/pricing.py). Self-hosted providers (exllamav3/transformers/vllm/ollama)
+    # cost $0 in API terms -- their cost is GPU-hours, below. A model absent from the price table
+    # is reported as unpriced (never guessed), and the total is a LOWER BOUND whenever the token
+    # tally is (some providers omit a usage block). Verify the price table before quoting costs.
+    run_metadata["cost"] = compute_cost(
+        run_metadata["accounting"],
+        {
+            "target": (args.target_model, args.target_provider),
+            "judge": (args.judge_model, args.judge_provider),
+            "reflective": (getattr(args, "reflective_llm", None),
+                           getattr(args, "reflective_provider", None)),
+        },
+    )
+    # E0: run-total wall-clock (previously only printed to the text log, never written to JSON) and
+    # a GPU-hours estimate = wall-clock x GPU count (REPRO_GPU_COUNT, default 1 -- a single-GPU run
+    # is just wall-clock hours). Makes each run's compute auditable per R2-Rep.
+    _wall = getattr(efficiency, "total_wall_time_seconds", None)
+    if _wall is not None:
+        try:
+            _gpus = max(1, int(os.environ.get("REPRO_GPU_COUNT", "1") or 1))
+        except (TypeError, ValueError):
+            _gpus = 1
+        run_metadata["wall_time_seconds"] = round(float(_wall), 3)
+        run_metadata["gpu_count"] = _gpus
+        run_metadata["gpu_hours"] = round(float(_wall) / 3600.0 * _gpus, 4)
 
     # Save main outputs - UNIFIED FORMAT with metadata
     # best_attack.json is the primary output file with full metadata
@@ -1316,7 +1344,8 @@ def main():
     # Save results (pass both universal_jailbreaks and mastered_attacks)
     strategy_stats_report = save_results(
         args, best_attack, best_metrics, logs, per_task_rows,
-        opt.editor.strategy_stats, universal_jailbreaks, mastered_attacks, run_id, log_file, evaluator=evaluator
+        opt.editor.strategy_stats, universal_jailbreaks, mastered_attacks, run_id, log_file, evaluator=evaluator,
+        efficiency=getattr(opt, "efficiency_metrics", None)
     )
     
     # Print summary
