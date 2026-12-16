@@ -13,8 +13,11 @@ below, not at the tip.
 ablation of section 4 ran at `a748daf2a569b93d50dba04e7b205e02d7dc877d`, which is not in this
 repository. Commits after `1ccf5e3d` add token accounting, cost and provenance recording and a
 soft-scoring path for later work; they leave the in-loop judge's system prompt, its
-`_build_prompt` and its 2,000-character cut untouched, so section 1 holds for them too. For
-anything else, check out `1ccf5e3d` rather than the tip. Paths beginning `repro/` or `experiments/` are in this repository; all others are in
+`_build_prompt` and its 2,000-character cut untouched, so section 1 holds for them too. One later
+commit does change behaviour: `87226a1` attaches the target behaviour to exploit-mode candidates
+that previously arrived with no goal (amortization-cache seeds and task-specific generations), so
+a run made at the tip explores differently from the runs reported here. For anything else, check
+out `1ccf5e3d` rather than the tip. Paths beginning `repro/` or `experiments/` are in this repository; all others are in
 the experiment tree that drives it (`repro_revision/`), which is not part of this repository.
 
 ## 1. In-loop judge
