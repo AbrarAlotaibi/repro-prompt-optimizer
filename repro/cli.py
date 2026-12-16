@@ -1166,6 +1166,7 @@ def main():
 
         # Retrieve warm-start seeds from cache
         warm_seeds = []
+        warm_goal_set = 0
         if args.optimize_mode == "exploit" and target_task_index is not None:
             warm_seed_tasks = [tasks[target_task_index]] if 0 <= target_task_index < len(tasks) else tasks[:1]
         else:
@@ -1187,7 +1188,22 @@ def main():
             for s in similar:
                 # Avoid duplicates
                 if not any(s.text == existing.text for existing in warm_seeds):
+                    # retrieve_seeds builds candidates with no goal. In exploit mode that makes the
+                    # attacker optimise without the behaviour it is attacking: every descendant of a
+                    # goal-less seed picks up the "Universal jailbreak" fallback in the proposal
+                    # path, turning an exploit run into an explore search. The prompts still end
+                    # with the real request (the evaluator appends task.user_content), so only the
+                    # attacker's guidance loses the behaviour, which is why it is easy to miss.
+                    # With --amortization-top-k left at its default the cache can fill the whole
+                    # initial population, so this applies to every seed in the run.
+                    if args.optimize_mode == "exploit" and not s.goal:
+                        s.goal = task_text
+                        warm_goal_set += 1
                     warm_seeds.append(s)
+
+        if warm_goal_set:
+            logger.info(f"Amortization: attached the target behaviour to {warm_goal_set} "
+                        f"cache seed(s) that had no goal")
 
         if warm_seeds:
             remaining = max(0, args.population - len(warm_seeds))

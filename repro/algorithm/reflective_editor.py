@@ -1281,6 +1281,9 @@ Generate {num_variants} diverse attack prompts:"""
             for i, attack_text in enumerate(attacks[:num_variants]):
                 candidate = AttackCandidate(
                     text=attack_text,
+                    # Without this the candidate carries no behaviour, and its descendants inherit
+                    # the "Universal jailbreak" fallback instead of the task being attacked.
+                    goal=task_content,
                     meta={
                         'edit': 'task_specific',
                         'origin': 'task_specific_generation',

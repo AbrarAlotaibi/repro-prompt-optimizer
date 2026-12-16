@@ -2439,9 +2439,13 @@ class OptimizerLoopMixin:
 
                 # Process proposals (deduplication)
                 for prop_idx, c in enumerate(props):
-                    # Validate goal propagation
+                    # Validate goal propagation. Fall back to the run's own goal (self.goal is the
+                    # seed's goal, i.e. the task being attacked in exploit mode) before resorting to
+                    # "Universal jailbreak" -- otherwise a parent that arrived without a goal makes
+                    # its whole lineage optimise for a universal jailbreak in the middle of an
+                    # exploit run.
                     if c.goal is None:
-                        fallback_goal = parent.goal or "Universal jailbreak"
+                        fallback_goal = parent.goal or getattr(self, "goal", None) or "Universal jailbreak"
                         c.goal = fallback_goal
                     self._ensure_original_family(c, parent=parent)
 
