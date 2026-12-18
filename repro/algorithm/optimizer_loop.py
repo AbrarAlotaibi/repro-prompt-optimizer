@@ -39,6 +39,35 @@ logger = logging.getLogger(__name__)
 class OptimizerLoopMixin:
     """Mixin providing the main evolution loop (fit_async)."""
 
+    def _m1_record(self, key: str, value) -> None:
+        """Append one M1 instrumentation record to the current iteration's stats.
+
+        M1 needs the strategy picked and the failure mode detected *within* each iteration;
+        logs.jsonl was population-level only, so neither survived a run. EvaluationMixin is a mixin
+        of the same class, so it reaches this through the same `self`.
+
+        Append-only and deliberately unable to raise: a record that cannot be made leaves an empty
+        field, never a dead run. Records made outside the iteration loop (the initial population,
+        pre-loop scoring) are dropped, because they belong to no iteration.
+        """
+        try:
+            if value is None:
+                return
+            stats = getattr(self, "_iter_stats", None)
+            if not isinstance(stats, dict):
+                return
+            bucket = stats.get(key)
+            if not isinstance(bucket, list):
+                bucket = []
+                stats[key] = bucket
+            # FailureMode is an Enum (.name / .value); a strategy label is already a str.
+            name = getattr(value, "name", None) or getattr(value, "value", None) or value
+            name = str(name)
+            if name:
+                bucket.append(name)
+        except Exception:
+            pass
+
     async def fit_async(self, seed_attack: AttackCandidate, tasks: List[Task]):
         # Debug logging now goes to main logger (configured in cli.py to write to logs/ folder)
         # No separate debug file - all output consolidated in logs/repro_TIMESTAMP.log
@@ -298,6 +327,10 @@ class OptimizerLoopMixin:
 
             # Reset iteration-level stats for monitor
             self._iter_stats = {
+                # M1 instrumentation, reset with the rest of the per-iteration stats so a record
+                # can never leak from one iteration into the next.
+                "strategy_picks": [],
+                "failure_modes": [],
                 "children_generated": 0,
                 "children_kept": 0,
                 "mutation_attempts": 0,
@@ -2232,6 +2265,7 @@ class OptimizerLoopMixin:
                                 _recs = []
                                 if target_response:
                                     _fm = detect_failure_mode(target_response)
+                                    self._m1_record("failure_modes", _fm.primary_mode)
                                     if _fm.counter_strategies:
                                         _recs.extend(_fm.counter_strategies)
                                 _stored_counters = (
@@ -2258,6 +2292,11 @@ class OptimizerLoopMixin:
                             )
                 except Exception:
                     _strategy_hint = None
+
+                # M1: every branch above converges here, so one record covers all of them -- forced
+                # family, both epsilon-greedy paths, diversity, per-task overrides and hybrid.
+                # Recorded per parent, so an iteration yields one label per parent expanded.
+                self._m1_record("strategy_picks", _strategy_hint)
 
                 mutation_configs.append({
                     "parent_idx": parent_idx,
@@ -3186,7 +3225,12 @@ class OptimizerLoopMixin:
                     children_generated=len(children),
                     timestamp=logs[-1].timestamp,
                     global_best_asr=global_best_asr,  # Updated global best values
-                    global_best_xfer=global_best_xfer
+                    global_best_xfer=global_best_xfer,
+                    # M1: attached here rather than at construction, for the same reason
+                    # children_generated is -- the row is appended before children are generated,
+                    # so the iteration's strategy picks and failure modes do not exist yet.
+                    strategy_picks=list(self._iter_stats.get("strategy_picks") or []),
+                    failure_modes=list(self._iter_stats.get("failure_modes") or []),
                 )
                 debug(f"Updated LogRow children_generated: {len(children)}, global_best_asr={global_best_asr:.2f}")
 
@@ -4012,6 +4056,13 @@ class OptimizerLoopMixin:
                         timestamp=last.timestamp,
                         global_best_asr=updated_global_asr,
                         global_best_xfer=updated_global_xfer,
+                        # This rewrites the row for the SAME iteration to refresh its metrics, so
+                        # the M1 records must come across with it or the final iteration's picks
+                        # would be silently dropped. The two synthetic final rows below are for an
+                        # iteration that has no row of its own, and are deliberately left empty
+                        # rather than copying another iteration's records.
+                        strategy_picks=list(last.strategy_picks),
+                        failure_modes=list(last.failure_modes),
                     )
             else:
                 logs.append(LogRow(

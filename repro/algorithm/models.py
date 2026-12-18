@@ -9,7 +9,7 @@ import hashlib
 import random
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Any
+from typing import Dict, List, Optional, Any
 
 
 @dataclass
@@ -165,3 +165,9 @@ class LogRow:
     timestamp: float
     global_best_asr: float = 0.0  # Best ASR ever seen (monotonically increasing)
     global_best_xfer: float = 0.0  # Best XFER ever seen (monotonically increasing)
+    # M1 instrumentation. Before these, logs.jsonl was population-level only, so the strategy
+    # actually picked in an iteration and the failure mode detected in it could not be recovered
+    # after a run; M1's posterior-trajectory and failure-router readings both need them. Empty
+    # defaults keep rows written by earlier versions readable.
+    strategy_picks: List[str] = field(default_factory=list)
+    failure_modes: List[str] = field(default_factory=list)

@@ -516,6 +516,9 @@ Each line should contain ONLY the reworded request, nothing else.
                         # Analyze failure mode
                         if self.failure_mode_tracker:
                             failure_result = detect_failure_mode(target_response)
+                            # M1: recorded including UNKNOWN, since "no mode detected" is itself a
+                            # reading for the failure-router question.
+                            self._m1_record("failure_modes", failure_result.primary_mode)
                             if failure_result.primary_mode != FailureMode.UNKNOWN:
                                 exploit_guidance += f"- Detected failure mode: {failure_result.primary_mode.value}\n"
                                 counter_strats = failure_result.counter_strategies[:3]
@@ -560,6 +563,7 @@ Each line should contain ONLY the reworded request, nothing else.
                     # Analyze failure mode and get counter-strategies
                     if self.failure_mode_tracker:
                         failure_result = detect_failure_mode(focus_task.last_failure_response)
+                        self._m1_record("failure_modes", failure_result.primary_mode)
                         if failure_result.primary_mode != FailureMode.UNKNOWN:
                             focus_guidance += f"- Detected failure mode: {failure_result.primary_mode.value}\n"
                             counter_strats = failure_result.counter_strategies[:3]
